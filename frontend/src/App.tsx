@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BAND_ORDER, bandHex } from "./bandColors";
 import {
   ChevronLeft,
   ChevronRight,
@@ -33,6 +34,7 @@ import { VerticalProfilePanel } from "./components/VerticalProfilePanel";
 import { mapApiSpaceObjects, SPACE_CATALOG, type SpaceObject } from "./utils/spaceOrbits";
 import { fmtOdds } from "./components/ConjunctionsTab";
 import { fmtUtc } from "./components/WatchlistTab";
+import { SpaceResultsPanel } from "./components/SpaceResultsPanel";
 import { breakupFx, fxPlaybackRate } from "./utils/explosionFx";
 import { nearMissPlaybackRate } from "./utils/nearMiss";
 import { ascentRealSec } from "./utils/ascentFx";
@@ -219,6 +221,21 @@ const TOUR_REENTRY: Partial<SimulationRequest> = {
   replan_on_breakup: true,
 };
 
+/** The band colours, top band first, as drawn on the map and the charts (bandColors.ts). */
+const BandRampLegend: React.FC<{ label: string }> = ({ label }) => (
+  <span
+    className="legend-item"
+    title="4D closures by flight level: FL360–FL450 lightest, then FL280–FL360, FL180–FL280, and SFC–FL180 darkest"
+  >
+    <span className="legend-ramp">
+      {BAND_ORDER.map((id) => (
+        <span key={id} style={{ background: bandHex(id) }} />
+      ))}
+    </span>
+    {label}
+  </span>
+);
+
 export const App: React.FC = () => {
   const [request, setRequest] = useState<SimulationRequest>(DEFAULT_REQUEST);
   const [sim, setSim] = useState<SimulationResponse | null>(null);
@@ -262,6 +279,15 @@ export const App: React.FC = () => {
   const [terrainExaggeration, setTerrainExaggeration] = useState<number>(6.5);
   const [showSpaceLayer, setShowSpaceLayer] = useState<boolean>(true);
   const [isGlobeMode, setIsGlobeMode] = useState<boolean>(false);
+  // Read by the tour (a stable callback) to leave the globe once, not toggle it back
+  const isGlobeModeRef = useRef(false);
+  // When the tour last asked to leave the globe: a flight that is cut short (a drag mid-zoom)
+  // leaves the map on the globe, so the request lapses and the next step asks again
+  const globeExitAtRef = useRef(-Infinity);
+  useEffect(() => {
+    isGlobeModeRef.current = isGlobeMode;
+    if (!isGlobeMode) globeExitAtRef.current = -Infinity;
+  }, [isGlobeMode]);
   // The space-time view: height is time (utils/spaceTime.ts)
   const [spaceTime, setSpaceTime] = useState<boolean>(false);
   // Height is time, so one band at a time (or all of them, overlapping)
@@ -1101,6 +1127,14 @@ export const App: React.FC = () => {
       setIsPlaying(true);
       return;
     }
+    // The tour tells the airspace story: leave the globe and the Space tab (which hide the
+    // airspace there) and stop the orbital cloud's clock, whatever the user had open before
+    if (isGlobeModeRef.current && performance.now() - globeExitAtRef.current > 2000) {
+      globeExitAtRef.current = performance.now();
+      setZoomWorldTrigger((n) => n + 1);
+    }
+    setControlTab((t) => (t === "space" ? "setup" : t));
+    setBreakupPlaying(false);
     setTourShowsCheck(stepIdx === 4);
     if (stepIdx <= 4) {
       if (stepIdx === 0) setRequest({ ...DEFAULT_REQUEST, ...TOUR_REENTRY });
@@ -1498,7 +1532,7 @@ export const App: React.FC = () => {
                     <X size={12} />
                   </button>
                 </div>
-                <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                   Airspace closed: area x hours, every level up to FL450 (km²·h)
                 </span>
                 {rows.map(([label, v, color, note]) => (
@@ -1522,7 +1556,7 @@ export const App: React.FC = () => {
                     href={RECORD_SOURCE.url}
                     target="_blank"
                     rel="noreferrer"
-                    style={{ fontSize: 10.5, color: "var(--text-muted)" }}
+                    style={{ fontSize: 11.5, color: "var(--text-muted)" }}
                     title="The FAA's zones are ProPublica's map data for this article"
                   >
                     Map data: {RECORD_SOURCE.title}
@@ -1694,7 +1728,18 @@ export const App: React.FC = () => {
       )}
 
       {/* Right Analytics Rail (Collapsible) */}
-      {rightOpen ? (
+      {rightOpen && spaceMode ? (
+        // The space view hides the airspace plan, so its results would describe nothing on screen
+        <SpaceResultsPanel
+          spaceStats={spaceStats}
+          conjunctions={conjunctions}
+          conjunctionsLoading={conjunctionsLoading}
+          clockMs={globeClockMs}
+          onOpenConjunctions={handleOpenConjunctions}
+          onBackToAirspace={() => setControlTab("setup")}
+          onCollapse={() => setRightOpen(false)}
+        />
+      ) : rightOpen ? (
         <AnalyticsPanel
           sim={sim}
           currentTimeMin={currentTimeMin}
@@ -1751,7 +1796,7 @@ export const App: React.FC = () => {
       />
 
       {/* Globe badge: the most likely close approach in orbit, from the conjunction screening */}
-      {isGlobeMode && (spaceMode || !reopenToast) && !pendingBand && !dropPinMode && (
+      {isGlobeMode && (spaceMode || !reopenToast) && !pendingBand && !dropPinMode && demoStep === null && (
         <div
           className="space-regime-badge glass-panel mono"
           style={{ pointerEvents: "auto", display: "inline-flex", alignItems: "center", gap: 8 }}
@@ -1771,7 +1816,7 @@ export const App: React.FC = () => {
             <button
               className="speed-pill"
               style={{
-                fontSize: 9.5,
+                fontSize: 11,
                 color: topConjunction?.status === "act" ? "#fca5a5" : "#fde047",
                 borderColor: topConjunction?.status === "act" ? "rgba(239,68,68,0.45)" : "rgba(234,179,8,0.45)",
               }}
@@ -1800,10 +1845,7 @@ export const App: React.FC = () => {
         >
           {spotlight ? (
             <>
-              <span className="legend-item">
-                <span className="legend-swatch" style={{ background: "rgba(244, 63, 94, 0.55)" }} />
-                4D closure now
-              </span>
+              <BandRampLegend label="4D closure now, FL450 to SFC" />
               <span className="legend-item">
                 <span className="legend-swatch dashed" />
                 Static closure, every level, all hour
@@ -1819,6 +1861,7 @@ export const App: React.FC = () => {
             </span>
           ) : (
             <>
+            {!isGlobeMode && <BandRampLegend label="4D closure, FL450 to SFC" />}
             <span className="legend-item">
               <span className="legend-dot" style={{ background: "#10b981" }} />
               Clear
@@ -1990,6 +2033,7 @@ export const App: React.FC = () => {
           setCurrentTimeMin(t);
         }}
         countdownSec={ascentSec}
+        spaceClockMs={spaceMode ? globeClockMs : null}
         onChangeSpeed={setSpeed}
       />
 
@@ -2022,6 +2066,7 @@ export const App: React.FC = () => {
               ? "Each band reopens only after controller approval"
               : "Bands reopen automatically once their Pc is below the target"
           }
+          breakupAltKm={request.breakup_alt_km}
           onClose={() => setNotamOpen(false)}
         />
       )}

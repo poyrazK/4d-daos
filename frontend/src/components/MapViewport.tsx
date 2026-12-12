@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import { patchRasterTileAbortRace } from "../utils/maplibrePatches";
 import { IconLayer, PathLayer, PolygonLayer, ScatterplotLayer, TextLayer } from "@deck.gl/layers";
+import { bandVolumeStyle, type SliceVisualStyle } from "../bandColors";
 import { SimpleMeshLayer } from "@deck.gl/mesh-layers";
 import { JET_MESH } from "../utils/jetMesh";
 import {
@@ -228,55 +229,8 @@ function applySkyAndTerrain(
   }
 }
 
-interface SliceVisualStyle {
-  outerFill: [number, number, number, number];
-  innerFill: [number, number, number, number];
-  ceilingLine: [number, number, number, number];
-  floorLine: [number, number, number, number];
-  coreLine: [number, number, number, number];
-  pillarLine: [number, number, number, number];
-}
-
-// Glass, not paint: faint fills, so the debris, touchdowns and traffic inside stay readable, and
-// bright rims that carry each band's shape. The core (where the fragments are) is a shade denser
-// than the conformal margin round it.
-const STRATUM_PALETTE: Record<string, SliceVisualStyle> = {
-  FL360_450: {
-    outerFill: [225, 29, 72, 22],
-    innerFill: [244, 63, 94, 40],
-    ceilingLine: [253, 164, 175, 255],
-    floorLine: [251, 113, 133, 200],
-    coreLine: [255, 228, 230, 235],
-    pillarLine: [253, 164, 175, 165],
-  },
-  FL280_360: {
-    outerFill: [234, 88, 12, 20],
-    innerFill: [249, 115, 22, 38],
-    ceilingLine: [253, 186, 116, 255],
-    floorLine: [251, 146, 60, 195],
-    coreLine: [255, 237, 213, 225],
-    pillarLine: [253, 186, 116, 160],
-  },
-  FL180_280: {
-    outerFill: [217, 119, 6, 19],
-    innerFill: [245, 158, 11, 36],
-    ceilingLine: [252, 211, 77, 250],
-    floorLine: [251, 191, 36, 190],
-    coreLine: [254, 243, 199, 220],
-    pillarLine: [252, 211, 77, 155],
-  },
-  SFC_180: {
-    outerFill: [202, 138, 4, 18],
-    innerFill: [234, 179, 8, 34],
-    ceilingLine: [254, 240, 138, 245],
-    floorLine: [250, 204, 21, 180],
-    coreLine: [254, 249, 195, 210],
-    pillarLine: [254, 240, 138, 145],
-  },
-};
-
 function getSliceVisualStyle(sl: HazardSlice): SliceVisualStyle {
-  return STRATUM_PALETTE[sl.band_id] ?? STRATUM_PALETTE.SFC_180;
+  return bandVolumeStyle(sl.band_id);
 }
 
 function getStratifiedBandZ(
@@ -450,6 +404,18 @@ function applyProjectionAndAtmosphere(
   }
 }
 
+// The place names are a raster layer. While the camera zooms a long way (leaving the globe,
+// flying to another scenario), MapLibre stretches the lower-zoom label tiles it already has
+// until sharper ones arrive, so names show up huge and blurred for seconds. Hide them until the
+// map settles.
+function hideLabelsUntilIdle(map: maplibregl.Map): void {
+  if (!map.getLayer("place-labels")) return;
+  map.setLayoutProperty("place-labels", "visibility", "none");
+  map.once("idle", () => {
+    if (map.getLayer("place-labels")) map.setLayoutProperty("place-labels", "visibility", "visible");
+  });
+}
+
 export interface CameraCommand {
   center?: [number, number];
   pitch?: number;
@@ -457,6 +423,29 @@ export interface CameraCommand {
   zoom?: number;
   duration?: number;
   seq: number;
+}
+
+// The plan's layers: hidden while the rocket is still climbing to the breakup
+const PLAN_LAYER_PREFIXES = [
+  "daos-",
+  "static-closure-",
+  "near-miss-",
+  "surface-hazard-",
+  "debris-footprint",
+  "reentry-window-",
+  "flight-ghost-",
+  "flight-conflict",
+  "flight-filed-",
+];
+const PLAN_LAYER_IDS = new Set([
+  "flight-active-paths",
+  "maneuver-halos",
+  "atc-flight-tags",
+  "sky-callout-labels",
+  "altitude-ladder-leaders",
+]);
+function isPlanLayerId(id: string): boolean {
+  return PLAN_LAYER_IDS.has(id) || PLAN_LAYER_PREFIXES.some((p) => id.startsWith(p));
 }
 
 // Layers kept in space mode: tracked objects, the breakup cloud in orbit and the close approaches.
@@ -858,6 +847,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
           terrainExagRef.current
         );
       } else if (isGlobeRef.current && z >= globeOut) {
+        hideLabelsUntilIdle(map);
         isGlobeRef.current = false;
         setIsGlobeMode(false);
         onGlobeModeChangeRef.current(false);
@@ -1028,6 +1018,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
       // The space-time view frames the new scenario itself (App), without the fly's zoom-out
       if (spaceTime) return;
       const mv = sim.scenario.map_view;
+      hideLabelsUntilIdle(mapRef.current);
       mapRef.current.flyTo({
         center: [mv.longitude, mv.latitude],
         zoom: mv.zoom,
@@ -1084,7 +1075,8 @@ export const MapViewport: React.FC<MapViewportProps> = ({
       bearing: 0,
       duration: 1200,
     });
-  }, [spotlight, sim, insetLeft, insetRight]);
+    // isGlobeMode: framing waits while on the globe, and runs once the map has left it
+  }, [spotlight, sim, insetLeft, insetRight, isGlobeMode]);
 
   // Toggle between whole-Earth Globe + Space view and local aviation corridor
   useEffect(() => {
@@ -1852,7 +1844,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
           color: tint(style.coreLine, sl),
           width: 1.6,
         });
-        groundRingPaths.push({ path: closeRing3D(outerPoly, 120), color: tint([244, 63, 94, 145], sl) });
+        groundRingPaths.push({ path: closeRing3D(outerPoly, 120), color: tint(style.groundRing, sl) });
 
         const n = outerPoly.length;
         for (const frac of [0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875]) {
@@ -1881,7 +1873,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
               sl.polygon_lonlat.map(
                 ([lon, lat]) => [lon, lat, 120]
               ),
-            getFillColor: (sl) => tint([244, 63, 94, 24], sl),
+            getFillColor: (sl) => tint(getSliceVisualStyle(sl).groundFill, sl),
           }),
           new PathLayer<{ path: [number, number, number][]; color: [number, number, number, number] }>({
             id: "daos-ground-footprint-rings",
@@ -2350,6 +2342,8 @@ export const MapViewport: React.FC<MapViewportProps> = ({
         return [56, 189, 248, alphaOverride ?? 255];
       }
       const a = alphaOverride ?? (selectedCallsign || spotlight ? 125 : 250);
+      // Before the breakup no plan has been issued: every flight is still on its filed route
+      if (climbing) return [16, 185, 129, a];
       if (viewMode === "static") {
         return f.static_status === "BLOCKED" ? [239, 68, 68, a] : [16, 185, 129, a];
       }
@@ -2372,7 +2366,7 @@ export const MapViewport: React.FC<MapViewportProps> = ({
         getRadius: (d) => (selectedCallsign === d.flight.callsign ? 5.2 : 3.2),
         getFillColor: (d) => resolveJetColor(d.flight, 190),
         updateTriggers: {
-          getFillColor: [viewMode, selectedCallsign],
+          getFillColor: [viewMode, selectedCallsign, climbing],
           getRadius: [selectedCallsign],
         },
       }),
@@ -2404,19 +2398,21 @@ export const MapViewport: React.FC<MapViewportProps> = ({
               x: info.x,
               y: info.y,
               title: `${f.callsign} (${f.aircraft_type}) · ${f.origin} → ${f.destination}`,
-              lines: [
+              lines: climbing
+                ? [`FL${f.cruise_fl} · on its filed route`, "No plan yet: the breakup has not happened"]
+                : [
                 `FL${f.cruise_fl} · static: ${f.static_status.toLowerCase()} · dynamic: ${f.daos_status.toLowerCase()}`,
                 f.reroute_note,
                 `Pc: ${f.unmitigated_risk_pc.toExponential(1)} unmitigated → ${f.max_risk_pc.toExponential(1)}`,
                 `Saved vs static: ${f.delay_saved_min} min · $${f.cost_saved_usd.toLocaleString()}`,
-              ],
+                  ],
             });
           } else {
             setHoverInfo(null);
           }
         },
         updateTriggers: {
-          getColor: [viewMode, selectedCallsign],
+          getColor: [viewMode, selectedCallsign, climbing],
           getScale: [selectedCallsign],
         },
       })
@@ -3767,6 +3763,69 @@ export const MapViewport: React.FC<MapViewportProps> = ({
       );
     }
 
+    // 9b. Side-on view: flight-level reference lines, so the band heights can be read off
+    if (cameraPitch >= 68 && !isGlobeMode && sim.hazard_slices.length > 0) {
+      const lat0 = sim.scenario.breakup_lat;
+      const lon0 = sim.scenario.breakup_lon;
+      const kmPerDegLat = 111.195;
+      const kmPerDegLon = kmPerDegLat * Math.cos((lat0 * Math.PI) / 180);
+      const hRad = (sim.scenario.heading_deg * Math.PI) / 180;
+      const ux = Math.sin(hRad);
+      const uy = Math.cos(hRad);
+      // Along the track (the camera looks across it), over every stretch this run closes
+      let dMin = Infinity;
+      let dMax = -Infinity;
+      for (const sl of sim.hazard_slices) {
+        for (const [lo, la] of sl.polygon_lonlat) {
+          const d = (lo - lon0) * kmPerDegLon * ux + (la - lat0) * kmPerDegLat * uy;
+          if (d < dMin) dMin = d;
+          if (d > dMax) dMax = d;
+        }
+      }
+      const padKm = Math.max(40, (dMax - dMin) * 0.12);
+      const at = (d: number): [number, number] => [
+        lon0 + (d * ux) / kmPerDegLon,
+        lat0 + (d * uy) / kmPerDegLat,
+      ];
+      // The band ladder (its labels run downrange on screen here) sits 0.55 deg east of the
+      // closures: run the lines past its labels so the FL labels at their ends stay clear of it
+      let maxLon = -Infinity;
+      for (const sl of sim.hazard_slices) for (const [lo] of sl.polygon_lonlat) if (lo > maxLon) maxLon = lo;
+      const kmPerPx = (78.271517 * Math.cos((lat0 * Math.PI) / 180)) / Math.pow(2, mapZoom);
+      const ladderEndKm = (maxLon + 0.55 - lon0) * kmPerDegLon * ux + 150 * kmPerPx;
+      const [aLon, aLat] = at(dMin - padKm);
+      const [bLon, bLat] = at(Math.max(dMax + padKm, ladderEndKm));
+      const levels = [180, 280, 360, 450].map((fl) => ({ fl, z: fl * 100 * 0.3048 * verticalScale }));
+      layers.push(
+        new PathLayer<{ path: [number, number, number][] }>({
+          id: "fl-reference-lines",
+          data: levels.map(({ z }) => ({ path: [[aLon, aLat, z], [bLon, bLat, z]] })),
+          pickable: false,
+          widthUnits: "pixels",
+          getPath: (d) => d.path,
+          getColor: [203, 213, 225, 70],
+          getWidth: 1,
+        }),
+        new TextLayer<{ position: [number, number, number]; text: string }>({
+          id: "fl-reference-labels",
+          // At the downrange end: the wind-by-height labels already sit at the up-range end
+          data: levels.map(({ fl, z }) => ({ position: [bLon, bLat, z], text: `FL${fl}` })),
+          pickable: false,
+          billboard: true,
+          sizeUnits: "pixels",
+          getPosition: (d) => d.position,
+          getText: (d) => d.text,
+          getSize: 11,
+          getColor: [226, 232, 240, 230],
+          getTextAnchor: "start",
+          getAlignmentBaseline: "center",
+          getPixelOffset: [6, 0],
+          fontFamily: "JetBrains Mono, monospace",
+          fontWeight: 600,
+        })
+      );
+    }
+
     // 10. Breakup Callout + Aligned Vertical Altitude Ladder (Zero Overlap)
     const skyLabels: {
       position: [number, number, number];
@@ -4481,11 +4540,18 @@ export const MapViewport: React.FC<MapViewportProps> = ({
     }
 
     if (faaLabel) layers.push(faaLabel);
-    // Overlapping labels give way to the more important one (utils/labelCollision.ts), projected
-    // with the overlay's own viewport (it follows the terrain), from its last frame
+    // While the rocket climbs to the breakup nothing has happened yet: hide the plan (closures,
+    // reroutes and their labels, near-misses, footprints) until T+0. Overlapping labels then give
+    // way to the more important one (utils/labelCollision.ts), projected with the overlay's own
+    // viewport (it follows the terrain), from its last frame
     const shown = spaceMode
       ? layers.filter((l) => isSpaceLayerId((l as { id: string }).id))
-      : labelsOnTop(declutterLabels(layers, overlayViewport(overlayRef.current)));
+      : labelsOnTop(
+          declutterLabels(
+            climbing ? layers.filter((l) => !isPlanLayerId((l as { id: string }).id)) : layers,
+            overlayViewport(overlayRef.current)
+          )
+        );
     overlayRef.current.setProps({ layers: shown as never[] });
   }, [
     sim,
@@ -4526,6 +4592,16 @@ export const MapViewport: React.FC<MapViewportProps> = ({
     spaceTimeBand,
   ]);
 
+  // Keep the hover box above the playback bar: lift it by however far its measured bottom runs over
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = tooltipRef.current;
+    if (!el || !hoverInfo) return;
+    const limit = window.innerHeight - 76;
+    const over = el.getBoundingClientRect().bottom - limit;
+    if (over > 0) el.style.top = `${Math.max(12, parseFloat(el.style.top) - over)}px`;
+  }, [hoverInfo]);
+
   return (
     <div
       className={`map-container ${isGlobeMode ? "is-globe" : ""}`}
@@ -4538,9 +4614,14 @@ export const MapViewport: React.FC<MapViewportProps> = ({
         <div
           className="deck-tooltip"
           style={{
-            left: Math.min(window.innerWidth - 280, hoverInfo.x + 14),
+            // Flip to the cursor's left near the right edge, and keep the whole box on screen
+            ...(hoverInfo.x + 14 + 276 > window.innerWidth
+              ? { right: Math.max(8, window.innerWidth - hoverInfo.x + 14) }
+              : { left: hoverInfo.x + 14 }),
+            // Its real height is measured once it is drawn (below): lines wrap
             top: Math.max(12, hoverInfo.y - 12),
           }}
+          ref={tooltipRef}
         >
           <div style={{ fontWeight: 600, marginBottom: 4, color: "#f4f4f5" }}>
             {hoverInfo.title}

@@ -8,6 +8,7 @@
 // The view is drawn in components/MapViewport.tsx; this file builds what it draws.
 
 import type { FlightPathResult, HazardSlice, SimulationResponse } from "../types";
+import { BAND_ORDER, bandRgb } from "../bandColors";
 
 export type Pos = [number, number, number];
 type Path4d = [number, number, number, number][];
@@ -290,10 +291,5 @@ export function nowPlane(d: SpaceTimeData, t: number): Pos[] {
   ];
 }
 
-/** Band colours, lowest to highest: deep red up to rose */
-export const BAND_RGB: [number, number, number][] = [
-  [190, 18, 60],
-  [225, 29, 72],
-  [244, 63, 94],
-  [251, 113, 133],
-];
+/** Band colours, lowest to highest: the same ramp as the map and the charts (bandColors.ts) */
+export const BAND_RGB: [number, number, number][] = [...BAND_ORDER].reverse().map(bandRgb);
